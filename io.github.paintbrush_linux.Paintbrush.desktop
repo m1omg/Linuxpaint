@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Paintbrush
+GenericName=Paint Program
+Comment=Draw and edit pictures
+Exec=paintbrush %F
+Icon=io.github.paintbrush_linux.Paintbrush
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;GTK;
+MimeType=image/png;image/jpeg;image/bmp;image/gif;image/tiff;image/webp;image/x-icon;
+Keywords=paint;draw;picture;image;pencil;brush;
+StartupNotify=true
+StartupWMClass=paintbrush
