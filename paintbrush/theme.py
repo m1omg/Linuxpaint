@@ -109,6 +109,8 @@ RULES = """
 .ribbon .swatch:hover { border-color: @pb_swatch_hover; }
 .ribbon checkbutton { color: @pb_fg; }
 .ribbon entry, .ribbon combobox button { min-height: 22px; padding-top: 0; padding-bottom: 0; }
+popover.ribbon-popup { background-color: @pb_ribbon_bg; }
+popover.ribbon-popup > .ribbon { background-color: transparent; border: none; }
 .statusbar { background-color: @pb_status_bg; border-top: 1px solid @pb_border;
     color: @pb_status_fg; }
 """

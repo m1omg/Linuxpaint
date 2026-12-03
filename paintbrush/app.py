@@ -295,7 +295,10 @@ class MainWindow(Gtk.ApplicationWindow):
     # --- keyboard ---------------------------------------------------------------------
     def do_key_press_event(self, event):
         focus = self.get_focus()
-        if isinstance(focus, (Gtk.Entry, Gtk.SpinButton)):
+        # Typing goes to a text field, or to a collapsed ribbon group's
+        # drop-down while it is open, rather than to the tool.
+        if isinstance(focus, (Gtk.Entry, Gtk.SpinButton)) or (
+                focus is not None and focus.get_ancestor(Gtk.Popover) is not None):
             if self.propagate_key_event(event):
                 return True
             return Gtk.ApplicationWindow.do_key_press_event(self, event)

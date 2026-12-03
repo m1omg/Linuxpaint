@@ -1,10 +1,11 @@
 """Status bar, thumbnail window and full-screen view."""
 
 import cairo
-from gi.repository import Gdk, Gtk
+from gi.repository import Gdk, Gtk, Pango
 
 from . import theme
 from .editor import ZOOM_LEVELS
+from .layout import SimpleContainer, place
 
 
 def _human(n):
@@ -17,16 +18,94 @@ def _human(n):
     return "Size: %.1fMB" % (n / 1024 / 1024)
 
 
+class StatusCells(SimpleContainer):
+    """The status bar's text cells, each followed by a separator.
+
+    Each cell asks for a fixed width so the columns stay put. In a narrow
+    window the cells give up their empty space first, so the text stays
+    whole; only then does text shrink to an ellipsis, last cell first.
+    The status bar therefore never holds the window open."""
+
+    __gtype_name__ = "PaintbrushStatusCells"
+
+    def __init__(self):
+        super().__init__()
+        self.cells = []  # (label, separator, width)
+
+    def add_cell(self, width):
+        label = Gtk.Label(xalign=0)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+        label.set_margin_start(8)
+        sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        self.add_child(label)
+        self.add_child(sep)
+        self.cells.append((label, sep, width))
+        return label
+
+    def _measure(self):
+        """[minimum, text, full, separator] width per cell."""
+        rows = []
+        for label, sep, width in self.cells:
+            minimum, text = label.get_preferred_width()
+            full = max(text, width + label.get_margin_start())
+            rows.append([minimum, text, full, sep.get_preferred_width()[1]])
+        return rows
+
+    def do_get_preferred_width(self):
+        rows = self._measure()
+        return (sum(r[0] + r[3] for r in rows), sum(r[2] + r[3] for r in rows))
+
+    def do_get_preferred_height(self):
+        minimum = natural = 0
+        for child in self.get_children():
+            m, n = child.get_preferred_height()
+            minimum, natural = max(minimum, m), max(natural, n)
+        return minimum, natural
+
+    @staticmethod
+    def share(rows, width):
+        """Cell widths for `width` pixels (separators included)."""
+        widths = [r[0] for r in rows]
+        spare = width - sum(r[0] + r[3] for r in rows)
+        for i, row in enumerate(rows):  # whole text, first cells first
+            give = max(0, min(spare, row[1] - widths[i]))
+            widths[i] += give
+            spare -= give
+        waiting = [i for i, row in enumerate(rows) if widths[i] < row[2]]
+        while spare > 0 and waiting:  # then the empty space, shared evenly
+            each = max(1, spare // len(waiting))
+            for i in list(waiting):
+                give = min(each, rows[i][2] - widths[i], spare)
+                widths[i] += give
+                spare -= give
+                if widths[i] >= rows[i][2]:
+                    waiting.remove(i)
+        return widths
+
+    def do_size_allocate(self, allocation):
+        self.set_allocation(allocation)
+        rows = self._measure()
+        x = allocation.x
+        for (label, sep, _w), row, width in zip(self.cells, rows,
+                                                self.share(rows, allocation.width)):
+            place(label, x, allocation.y, width, allocation.height)
+            x += width
+            place(sep, x, allocation.y, row[3], allocation.height)
+            x += row[3]
+
+
 class StatusBar(Gtk.Box):
     def __init__(self, editor):
         super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         self.editor = editor
         self.get_style_context().add_class("statusbar")
         self.set_size_request(-1, 26)
-        self.pos = self._cell(150)
-        self.sel = self._cell(150)
-        self.size = self._cell(150)
-        self.file = self._cell(130)
+        cells = StatusCells()
+        self.pos = cells.add_cell(150)
+        self.sel = cells.add_cell(150)
+        self.size = cells.add_cell(150)
+        self.file = cells.add_cell(130)
+        self.pack_start(cells, False, False, 0)
         self.pack_start(Gtk.Box(), True, True, 0)
         self.zoom_label = Gtk.Label(label="100%")
         self.zoom_label.set_width_chars(6)
@@ -53,14 +132,6 @@ class StatusBar(Gtk.Box):
         editor.connect("zoom-changed", lambda *_: self.refresh_zoom())
         self.refresh()
         self.refresh_zoom()
-
-    def _cell(self, width):
-        label = Gtk.Label(xalign=0)
-        label.set_size_request(width, -1)
-        label.set_margin_start(8)
-        self.pack_start(label, False, False, 0)
-        self.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 0)
-        return label
 
     def refresh(self):
         ed = self.editor

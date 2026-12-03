@@ -67,6 +67,13 @@ On Debian, Ubuntu or Mint:
     whatever theme the desktop uses.
 - **Canvas:** drag the handles at the right and bottom edges to resize the
   picture.
+- **Narrow windows:** the window can be made narrow (to roughly 360 px with
+  the default theme), for example to sit beside another window.
+  - Ribbon groups that don't fit collapse into drop-down buttons, least-used
+    first; the collapsed Colors button shows Color 1 and Color 2.
+  - If even the collapsed groups don't fit, the tab scrolls sideways (the
+    mouse wheel works too).
+  - The status bar gives up its empty space first, then shortens its text.
 - **Undo:** up to 50 steps.
 - **Saved preferences:** in `~/.config/paintbrush/settings.json`.
 

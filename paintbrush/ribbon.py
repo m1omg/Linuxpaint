@@ -9,6 +9,7 @@ from gi.repository import Gdk, GLib, Gtk, PangoCairo
 from . import shapes, theme
 from .editor import BRUSHES, PALETTE, CUSTOM_SLOTS
 from .imageops import rgb_float
+from .layout import SimpleContainer, place
 
 try:
     from . import icons as _icons
@@ -63,22 +64,201 @@ def icon(name, size):
 
 # --- building blocks ---------------------------------------------------------------
 
-def group(title, content):
-    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-    box.set_margin_start(4)
-    box.set_margin_end(4)
-    box.set_margin_top(3)
-    box.pack_start(content, True, True, 0)
+def _group_label(title):
     label = Gtk.Label(label=title)
     label.get_style_context().add_class("group-label")
-    box.pack_end(label, False, False, 1)
-    outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-    outer.pack_start(box, False, False, 0)
-    sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
-    sep.set_margin_top(4)
-    sep.set_margin_bottom(4)
-    outer.pack_start(sep, False, False, 0)
-    return outer
+    return label
+
+
+class RibbonGroup:
+    """A titled group of controls on a ribbon tab.
+
+    When the tab has room, the controls sit in the ribbon with the title
+    underneath. When it does not, the group shows as a single button with
+    the group's icon and title, and the same controls drop down below it.
+    Groups with a lower `rank` collapse first; a group whose `rank` is None,
+    one that is already a single drop-down button, never collapses.
+    `image` replaces the icon on the collapsed button."""
+
+    def __init__(self, title, content, icon_name, rank, image=None):
+        self.title = title
+        self.content = content
+        self.rank = rank
+        self._full_size = (0, 0, 0, 0)  # min/natural width, min/natural height
+
+        self.full = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        self.full.set_margin_start(4)
+        self.full.set_margin_end(4)
+        self.full.set_margin_top(3)
+        self.full.pack_start(content, True, True, 0)
+        self.full.pack_end(_group_label(title), False, False, 1)
+
+        self.button = Gtk.ToggleButton()
+        self.button.add(_big_content(icon_name, title, arrow=True, image=image))
+        self.button.set_tooltip_text(title)
+        self.button.set_margin_start(2)
+        self.button.set_margin_end(2)
+        self.button.set_margin_top(3)
+        self.button.set_margin_bottom(1)  # a two-line title still fits the ribbon's height
+        self.button.connect("toggled", self._on_toggled)
+
+        self.sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        self.sep.set_margin_top(4)
+        self.sep.set_margin_bottom(4)
+
+        self.popover = None
+        self._popup_box = None
+
+    def widgets(self):
+        return self.full, self.button, self.sep
+
+    def is_open(self):
+        """True while the controls are away in the drop-down."""
+        return self.content.get_parent() is not self.full
+
+    def full_size(self):
+        """Size of the expanded group, remembered while its controls are away."""
+        if not self.is_open():
+            widths = self.full.get_preferred_width()
+            self._full_size = widths + self.full.get_preferred_height_for_width(widths[1])
+        return self._full_size
+
+    def button_size(self):
+        """Natural width of the collapsed button, and its height at that width
+        (measured without a width, a title like "Show or hide" would wrap)."""
+        width = self.button.get_preferred_width()[1]
+        return (width,) + self.button.get_preferred_height_for_width(width)
+
+    def close(self):
+        if self.popover is not None and self.popover.get_visible():
+            self.popover.popdown()
+
+    def _on_toggled(self, button):
+        if not button.get_active():
+            self.close()
+            return
+        if self.popover is None:
+            self._make_popover()
+        self._move_content(self._popup_box)
+        self.popover.popup()
+
+    def _make_popover(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        box.get_style_context().add_class("ribbon")  # same look as in the ribbon
+        box.pack_end(_group_label(self.title), False, False, 1)
+        box.show_all()
+        pop = Gtk.Popover.new(self.button)
+        pop.set_position(Gtk.PositionType.BOTTOM)
+        pop.get_style_context().add_class("ribbon-popup")
+        pop.add(box)
+        pop.connect("closed", lambda *_: self.button.set_active(False))
+        # Bring the controls home only once the closing animation has finished.
+        pop.connect("unmap", lambda *_: self.button.get_active() or self._move_content(self.full))
+        self.popover, self._popup_box = pop, box
+
+    def _move_content(self, box):
+        parent = self.content.get_parent()
+        if parent is box:
+            return
+        if parent is not None:
+            parent.remove(self.content)
+        box.pack_start(self.content, True, True, 0)
+
+
+class RibbonPage(SimpleContainer):
+    """One ribbon tab: groups side by side. When the window is too narrow
+    for all of them, the lowest-ranked groups collapse into drop-down
+    buttons, so the ribbon never holds the window open."""
+
+    __gtype_name__ = "PaintbrushRibbonPage"
+
+    def __init__(self):
+        super().__init__()
+        self.groups = []
+
+    def add_group(self, title, content, icon_name, rank, image=None):
+        grp = RibbonGroup(title, content, icon_name, rank, image)
+        self.groups.append(grp)
+        for widget in grp.widgets():
+            self.add_child(widget)
+        return grp
+
+    def close_popups(self):
+        for grp in self.groups:
+            grp.close()
+
+    # --- size ---------------------------------------------------------------------
+    def _measure(self):
+        """(group, expanded width, collapsed width, separator width) per group."""
+        sizes = []
+        for grp in self.groups:
+            full = grp.full_size()[1]
+            compact = grp.button_size()[0]
+            sep = grp.sep.get_preferred_width()[1]
+            sizes.append((grp, full, compact, sep))
+        return sizes
+
+    def do_get_preferred_width(self):
+        minimum = natural = 0
+        for grp, full, compact, sep in self._measure():
+            minimum += (full if grp.rank is None else min(full, compact)) + sep
+            natural += full + sep
+        return minimum, natural
+
+    def do_get_preferred_height(self):
+        minimum = natural = 0
+        for grp in self.groups:
+            _mw, _nw, full_min, full_nat = grp.full_size()
+            _bw, btn_min, btn_nat = grp.button_size()
+            sep_min, sep_nat = grp.sep.get_preferred_height()
+            minimum = max(minimum, full_min, btn_min, sep_min)
+            natural = max(natural, full_nat, btn_nat, sep_nat)
+        return minimum, natural
+
+    @staticmethod
+    def choose_collapsed(sizes, width):
+        """The groups to collapse so the rest fit in `width` pixels.
+
+        sizes: (group, expanded width, collapsed width, separator width).
+        Groups collapse in rank order; then, most important first, any
+        group that fits again after a wider one collapsed is reopened. A
+        group whose drop-down is open stays collapsed."""
+        need = sum(full + sep for _g, full, _c, sep in sizes)
+        collapsed = set()
+        for grp, full, compact, _sep in sizes:
+            if grp.is_open():
+                collapsed.add(grp)
+                need -= full - compact
+        savers = sorted((s for s in sizes
+                         if s[0].rank is not None and s[2] < s[1] and s[0] not in collapsed),
+                        key=lambda s: s[0].rank)
+        for grp, full, compact, _sep in savers:
+            if need <= width:
+                break
+            collapsed.add(grp)
+            need -= full - compact
+        for grp, full, compact, _sep in reversed(savers):
+            if grp in collapsed and need + full - compact <= width:
+                collapsed.discard(grp)
+                need += full - compact
+        return collapsed
+
+    def do_size_allocate(self, allocation):
+        self.set_allocation(allocation)
+        sizes = self._measure()
+        collapsed = self.choose_collapsed(sizes, allocation.width)
+        x = allocation.x
+        for grp, full, compact, sep in sizes:
+            if grp in collapsed:
+                shown, hidden, width = grp.button, grp.full, compact
+            else:
+                shown, hidden, width = grp.full, grp.button, full
+            place(shown, x, allocation.y, width, allocation.height)
+            shown.set_child_visible(True)
+            hidden.set_child_visible(False)
+            x += width
+            place(grp.sep, x, allocation.y, sep, allocation.height)
+            x += sep
 
 
 def _big_content(icon_name, label, arrow=False, image=None):
@@ -233,6 +413,29 @@ class Swatch(Gtk.DrawingArea):
         draw_swatch(cr, rgb or (255, 255, 255), alloc.width, alloc.height, rgb is None)
 
 
+class ColorIndicator(Gtk.DrawingArea):
+    """Color 1 over Color 2, for the button of a collapsed Colors group."""
+
+    def __init__(self, editor):
+        super().__init__()
+        self.editor = editor
+        self.set_size_request(32, 32)
+        editor.connect("colors-changed", lambda *_: self.queue_draw())
+
+    def do_draw(self, cr):
+        alloc = self.get_allocation()
+        x0, y0 = (alloc.width - 32) // 2, (alloc.height - 32) // 2
+        border = theme.color("swatch_border")
+        for rgb, x, y in ((self.editor.color2, 12, 12), (self.editor.color1, 2, 2)):
+            cr.rectangle(x0 + x + 0.5, y0 + y + 0.5, 17, 17)
+            cr.set_source_rgb(*rgb_float(rgb))
+            cr.fill_preserve()
+            cr.set_source_rgba(*border)
+            cr.set_line_width(1)
+            cr.stroke()
+        return False
+
+
 class ColorsGroup(Gtk.Box):
     """Color 1 / Color 2 selectors, the palette and Edit colors."""
 
@@ -325,9 +528,8 @@ class Ribbon(Gtk.Box):
         file_btn.show_all()
         self.notebook.set_action_widget(file_btn, Gtk.PackType.START)
 
-        self.home = self._home_page()
-        self.view_page = self._view_page()
-        self.text_page = self._text_page()
+        self.pages = [self._home_page(), self._view_page(), self._text_page()]
+        self.home, self.view_page, self.text_page = (self._scroller(p) for p in self.pages)
         self.notebook.append_page(self.home, Gtk.Label(label="Home"))
         self.notebook.append_page(self.view_page, Gtk.Label(label="View"))
         self.notebook.append_page(self.text_page, Gtk.Label(label="Text"))
@@ -337,6 +539,66 @@ class Ribbon(Gtk.Box):
         editor.connect("tool-changed", lambda *_: self._sync_tool_widgets())
         editor.connect("options-changed", lambda *_: self._sync_tool_widgets())
         self._sync_tool_widgets()
+        self._close_popups_after_commands()
+
+    # --- narrow windows ----------------------------------------------------------
+    def _scroller(self, page):
+        """Wrap a tab so that, if even its collapsed groups don't fit, it
+        scrolls sideways instead of making the window wider."""
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        sw.set_propagate_natural_width(True)
+        sw.set_propagate_natural_height(True)
+        sw.add(page)
+        sw.get_child().set_shadow_type(Gtk.ShadowType.NONE)
+        sw.connect("scroll-event", self._on_page_scroll)
+        return sw
+
+    @staticmethod
+    def _on_page_scroll(sw, event):
+        """Let an ordinary mouse wheel slide a tab that is cut off."""
+        adj = sw.get_hadjustment()
+        room = adj.get_upper() - adj.get_page_size()
+        if room <= 0:
+            return False
+        if event.direction == Gdk.ScrollDirection.SMOOTH:
+            _ok, _dx, delta = event.get_scroll_deltas()
+        elif event.direction == Gdk.ScrollDirection.UP:
+            delta = -1
+        elif event.direction == Gdk.ScrollDirection.DOWN:
+            delta = 1
+        else:
+            delta = 0
+        if not delta:
+            return False  # sideways scrolling: GTK already handles it
+        step = adj.get_page_size() ** (2 / 3)  # the step GTK uses for a wheel click
+        adj.set_value(max(adj.get_lower(), min(room, adj.get_value() + delta * step)))
+        return True
+
+    def close_popups(self):
+        for page in self.pages:
+            page.close_popups()
+
+    def _close_popups_after_commands(self):
+        """Close a collapsed group's drop-down once a command in it has run,
+        as the ribbon does when a button in it is clicked.
+
+        Stateless actions are watched through "activate" and stateful ones
+        through "change-state": a GSimpleAction stops forwarding activation
+        to change-state as soon as any "activate" handler is connected."""
+        def watch(action):
+            signal = "activate" if action.get_state() is None else "change-state"
+            return action.connect(signal, lambda *_: self.close_popups())
+
+        for name in self.window.list_actions():
+            watch(self.window.lookup_action(name))
+        app = self.window.get_application()
+        appearance = app.lookup_action("appearance") if app else None
+        if appearance is not None:
+            handler = watch(appearance)
+            self.connect("destroy", lambda *_: appearance.disconnect(handler))
+        # Palette swatches set colours directly rather than through an action.
+        self.editor.connect("colors-changed", lambda *_: self.close_popups())
 
     # --- file menu -----------------------------------------------------------------
     def _file_menu(self):
@@ -403,7 +665,7 @@ class Ribbon(Gtk.Box):
 
     # --- home ----------------------------------------------------------------------
     def _home_page(self):
-        page = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        page = RibbonPage()
         page.set_size_request(-1, 92)
 
         # Clipboard
@@ -414,7 +676,7 @@ class Ribbon(Gtk.Box):
         col.pack_start(small_button("copy", "Copy", "win.copy", "Copy (Ctrl+C)"), False, False, 0)
         col.pack_start(small_button("paste_from", "Paste from", "win.paste-from"), False, False, 0)
         clip.pack_start(col, False, False, 0)
-        page.pack_start(group("Clipboard", clip), False, False, 0)
+        page.add_group("Clipboard", clip, "paste", 0)
 
         # Image
         img = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
@@ -461,7 +723,7 @@ class Ribbon(Gtk.Box):
         ])
         col.pack_start(small_menu_button("rotate", "Rotate", rotate_menu), False, False, 0)
         img.pack_start(col, False, False, 0)
-        page.pack_start(group("Image", img), False, False, 0)
+        page.add_group("Image", img, "select_rect", 1)
 
         # Tools
         tools = Gtk.Grid(row_spacing=1, column_spacing=1)
@@ -477,7 +739,7 @@ class Ribbon(Gtk.Box):
             b.set_tooltip_text(tip)
             b.set_size_request(26, 24)
             tools.attach(b, i % 3, i // 3, 1, 1)
-        page.pack_start(group("Tools", tools), False, False, 0)
+        page.add_group("Tools", tools, "pencil", 3)
 
         # Brushes
         brush_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -497,7 +759,7 @@ class Ribbon(Gtk.Box):
         bm.add(lbl)
         bm.set_popup(brush_menu)
         brush_box.pack_start(bm, False, False, 0)
-        page.pack_start(group("Brushes", brush_box), False, False, 0)
+        page.add_group("Brushes", brush_box, "brushes", None)
 
         # Shapes
         shapes_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
@@ -522,7 +784,7 @@ class Ribbon(Gtk.Box):
         col.pack_start(small_menu_button("shape_fill", "Fill", fill_menu, "Shape fill"),
                        False, False, 0)
         shapes_box.pack_start(col, False, False, 0)
-        page.pack_start(group("Shapes", shapes_box), False, False, 0)
+        page.add_group("Shapes", shapes_box, "shapes", 2)
 
         # Size
         self.size_menu = Gtk.Menu()
@@ -538,10 +800,11 @@ class Ribbon(Gtk.Box):
         self.size_button.set_popup(self.size_menu)
         self.size_button.set_valign(Gtk.Align.START)
         self.size_button.set_tooltip_text("Size (Ctrl+Plus / Ctrl+Minus)")
-        page.pack_start(group("Size", self.size_button), False, False, 0)
+        page.add_group("Size", self.size_button, "size", None)
 
         # Colors
-        page.pack_start(group("Colors", ColorsGroup(self.window, self.editor)), False, False, 0)
+        page.add_group("Colors", ColorsGroup(self.window, self.editor), "edit_colors", 4,
+                       ColorIndicator(self.editor))
         return page
 
     # set_active() on a GtkToggleButton emits "clicked", so both handlers
@@ -622,14 +885,14 @@ class Ribbon(Gtk.Box):
 
     # --- view ------------------------------------------------------------------------
     def _view_page(self):
-        page = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        page = RibbonPage()
         zoom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         zoom.pack_start(big_button("zoom_in", "Zoom\nin", "win.zoom-in", "Zoom in (Ctrl+PgUp)"),
                         False, False, 0)
         zoom.pack_start(big_button("zoom_out", "Zoom\nout", "win.zoom-out",
                                    "Zoom out (Ctrl+PgDn)"), False, False, 0)
         zoom.pack_start(big_button("zoom_100", "100%", "win.zoom-100", "100%"), False, False, 0)
-        page.pack_start(group("Zoom", zoom), False, False, 0)
+        page.add_group("Zoom", zoom, "zoom_in", 3)
 
         show = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         for label, action in (("Rulers", "win.rulers"), ("Gridlines", "win.gridlines"),
@@ -637,14 +900,14 @@ class Ribbon(Gtk.Box):
             cb = Gtk.CheckButton(label=label)
             cb.set_action_name(action)
             show.pack_start(cb, False, False, 0)
-        page.pack_start(group("Show or hide", show), False, False, 0)
+        page.add_group("Show or hide", show, "rulers", 2)
 
         display = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         display.pack_start(big_button("fullscreen", "Full\nscreen", "win.fullscreen",
                                       "Full screen (F11)"), False, False, 0)
         display.pack_start(big_button("thumbnail", "Thumbnail", "win.thumbnail", toggle=True),
                            False, False, 0)
-        page.pack_start(group("Display", display), False, False, 0)
+        page.add_group("Display", display, "fullscreen", 1)
 
         look = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         for mode, icon_name, label, tip in (
@@ -653,12 +916,12 @@ class Ribbon(Gtk.Box):
                 ("dark", "theme_dark", "Dark", "Always dark")):
             look.pack_start(small_button(icon_name, label, "app.appearance", tip, toggle=True,
                                          target=S(mode)), False, False, 0)
-        page.pack_start(group("Appearance", look), False, False, 0)
+        page.add_group("Appearance", look, "theme_auto", 0)
         return page
 
     # --- text -------------------------------------------------------------------------
     def _text_page(self):
-        page = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        page = RibbonPage()
         font = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
         self.family_combo = Gtk.ComboBoxText.new_with_entry()
@@ -688,15 +951,16 @@ class Ribbon(Gtk.Box):
             b.set_tooltip_text(tip)
             row.pack_start(b, False, False, 0)
         font.pack_start(row, False, False, 0)
-        page.pack_start(group("Font", font), False, False, 0)
+        page.add_group("Font", font, "text", 2)
 
         bg = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         bg.pack_start(small_button("opaque", "Opaque", "win.text-background", toggle=True,
                                    target=S("opaque")), False, False, 0)
         bg.pack_start(small_button("transparent", "Transparent", "win.text-background",
                                    toggle=True, target=S("transparent")), False, False, 0)
-        page.pack_start(group("Background", bg), False, False, 0)
-        page.pack_start(group("Colors", ColorsGroup(self.window, self.editor)), False, False, 0)
+        page.add_group("Background", bg, "opaque", 0)
+        page.add_group("Colors", ColorsGroup(self.window, self.editor), "edit_colors", 1,
+                       ColorIndicator(self.editor))
         self.editor.connect("options-changed", lambda *_: self._sync_text())
         self._sync_text()
         return page
